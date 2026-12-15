@@ -316,6 +316,13 @@ where
     MainClient: bitcoin_jsonrpsee::client::MainClient + Sync,
     Signal: Future<Output = ()> + Send,
 {
+    /// How long to wait for a sequence message announcing a tip change.
+    /// The node publishes these from a background queue, so they can lag
+    /// behind the tip seen via RPC. Giving up too early is harmful: a late
+    /// message would be read after the sync as a new tip change.
+    const SEQUENCE_MSG_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(10);
+
     let mut sequence_stream =
         crate::zmq::subscribe_sequence(zmq_addr_sequence).await?;
     let mut block_hash = main_client.getbestblockhash().await?;
@@ -364,7 +371,34 @@ where
             tracing::trace!(
                 "reading next ZMQ sequence message, looking for block hash"
             );
-            let Some(msg) = sequence_stream.try_next().await? else {
+            let msg = match tokio::time::timeout(
+                SEQUENCE_MSG_TIMEOUT,
+                sequence_stream.try_next(),
+            )
+            .await
+            {
+                Ok(msg) => msg?,
+                Err(_elapsed) => {
+                    // The node drops messages published before it has
+                    // registered our subscription, so the tip change may
+                    // never be seen. Resubscribe, discarding any messages
+                    // that are still in flight, and sync to the node's tip.
+                    tracing::warn!(
+                        "timed out waiting for a ZMQ sequence message, \
+                         resubscribing"
+                    );
+                    sequence_stream =
+                        crate::zmq::subscribe_sequence(zmq_addr_sequence)
+                            .await?;
+                    block_hash = main_client.getbestblockhash().await?;
+                    block_parent = main_client
+                        .getblockheader(block_hash)
+                        .await?
+                        .prev_blockhash;
+                    continue 'sync;
+                }
+            };
+            let Some(msg) = msg else {
                 return Err(InitialSyncError::SequenceStreamEnded);
             };
             match msg {
