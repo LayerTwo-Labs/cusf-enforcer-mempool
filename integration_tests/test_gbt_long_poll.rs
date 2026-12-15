@@ -30,7 +30,7 @@ use crate::{
 
 /// `getblocktemplate` in template mode, unwrapping the response variant.
 /// `mode` is left unset, so this exercises the default-is-template path.
-async fn get_template(
+pub async fn get_template(
     client: &jsonrpsee::http_client::HttpClient,
     request: BlockTemplateRequest,
 ) -> anyhow::Result<BlockTemplate> {
