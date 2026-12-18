@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::{Amount, BlockHash, Transaction, Txid, Weight};
 use bitcoin_jsonrpsee::client::BlockTemplateTransaction;
@@ -267,6 +267,7 @@ pub struct TxFees {
 
 #[derive(Clone, Debug)]
 pub struct TxInfo {
+    pub ancestor_sigop_cost: u64,
     pub ancestor_modified_weight: Weight,
     pub ancestor_vsize: u64,
     pub bip125_replaceable: bool,
@@ -274,6 +275,8 @@ pub struct TxInfo {
     pub descendant_modified_weight: Weight,
     pub descendant_vsize: u64,
     pub fees: TxFees,
+    /// Consensus sigop cost, as Bitcoin Core's `GetTransactionSigOpCost`
+    pub sigop_cost: u64,
     pub modified_weight: Weight,
     pub spent_by: OrdSet<Txid>,
     /// Conflicts due to reasons other than shared inputs
@@ -337,21 +340,32 @@ pub enum MempoolUpdateError {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ByAncestorFeeRate(
-    OrdMap<refinement_cmp::RefinementCmp<FeeRate>, LinkedHashSet<Txid>>,
-);
+struct ByAncestorFeeRate {
+    txs: OrdMap<refinement_cmp::RefinementCmp<FeeRate>, LinkedHashSet<Txid>>,
+    /// Txs set aside by [`Self::defer`]
+    deferred: HashSet<Txid>,
+}
 
 impl ByAncestorFeeRate {
     fn insert(&mut self, fee_rate: FeeRate, txid: Txid) {
-        self.0
+        self.txs
             .entry(refinement_cmp::RefinementCmp(fee_rate))
             .or_default()
             .insert(txid);
     }
 
+    /// Hide a tx from iteration, until it is inserted with another fee rate
+    fn defer(&mut self, fee_rate: FeeRate, txid: Txid) {
+        self.remove(fee_rate, txid);
+        self.deferred.insert(txid);
+    }
+
     /// returns `true` if removed successfully, or `false` if not found
     fn remove(&mut self, fee_rate: FeeRate, txid: Txid) -> bool {
-        match self.0.entry(refinement_cmp::RefinementCmp(fee_rate)) {
+        if self.deferred.remove(&txid) {
+            return true;
+        }
+        match self.txs.entry(refinement_cmp::RefinementCmp(fee_rate)) {
             ordmap::Entry::Occupied(mut entry) => {
                 let txs = entry.get_mut();
                 txs.remove(&txid);
@@ -367,7 +381,7 @@ impl ByAncestorFeeRate {
     /// Iterate from low-to-high fee rate, in insertion order
     #[allow(dead_code)]
     fn iter(&self) -> impl DoubleEndedIterator<Item = (FeeRate, Txid)> + '_ {
-        self.0.iter().flat_map(|(fee_rate, txids)| {
+        self.txs.iter().flat_map(|(fee_rate, txids)| {
             txids.iter().map(|txid| (fee_rate.0, *txid))
         })
     }
@@ -376,7 +390,7 @@ impl ByAncestorFeeRate {
     fn iter_rev(
         &self,
     ) -> impl DoubleEndedIterator<Item = (FeeRate, Txid)> + '_ {
-        self.0.iter().rev().flat_map(|(fee_rate, txids)| {
+        self.txs.iter().rev().flat_map(|(fee_rate, txids)| {
             txids.iter().map(|txid| (fee_rate.0, *txid))
         })
     }
@@ -522,27 +536,24 @@ impl Mempool {
     /// Insert a tx into the mempool,
     /// stating conflicts with other txs due to reasons other than shared
     /// inputs.
+    /// `sigop_cost` is the tx's consensus sigop cost, which depends on the
+    /// outputs it spends.
     pub fn insert(
         &mut self,
         tx: Transaction,
         fee: Amount,
         conflicts_with: imbl::OrdSet<Txid>,
         modified_weight: Weight,
+        sigop_cost: u64,
     ) -> Result<Option<TxInfo>, MempoolInsertError> {
         let txid = tx.compute_txid();
         if self.txs.0.contains_key(&txid) {
             return Err(MempoolInsertError::TxAlreadyExists { txid });
         }
         // initially incorrect, must be computed after insertion
-        let mut ancestor_fees = fee;
-        // initially incorrect, must be computed after insertion
         let mut descendant_fees = fee;
         let modified_fee = fee;
         let vsize = tx.vsize() as u64;
-        // initially incorrect, must be computed after insertion
-        let mut ancestor_modified_weight = modified_weight;
-        // initially incorrect, must be computed after insertion
-        let mut ancestor_vsize = vsize;
         // initially incorrect, must be computed after insertion
         let mut descendant_modified_weight = modified_weight;
         // initially incorrect, must be computed after insertion
@@ -575,19 +586,22 @@ impl Mempool {
             OrdSet::new()
         };
         let info = TxInfo {
-            ancestor_modified_weight,
-            ancestor_vsize,
+            // Ancestor stats are computed after insertion
+            ancestor_modified_weight: modified_weight,
+            ancestor_sigop_cost: sigop_cost,
+            ancestor_vsize: vsize,
             bip125_replaceable: tx.is_explicitly_rbf(),
             depends,
             descendant_modified_weight,
             descendant_vsize,
             fees: TxFees {
-                ancestor: ancestor_fees,
+                ancestor: fee,
                 base: fee,
                 descendant: descendant_fees,
                 modified: modified_fee,
             },
             modified_weight,
+            sigop_cost,
             spent_by,
             conflicts_with: ancestry_conflicts,
         };
@@ -600,13 +614,7 @@ impl Mempool {
             "Inserted tx into mempool with {ndeps} deps and {nspenders} spenders"
         );
         self.txs.ancestors_mut(txid).for_each(
-            |(ancestor_tx, ancestor_info)| {
-                ancestor_vsize += ancestor_tx.vsize() as u64;
-                ancestor_modified_weight = saturating_add_weight(
-                    ancestor_modified_weight,
-                    ancestor_info.modified_weight,
-                );
-                ancestor_fees += ancestor_info.fees.modified;
+            |(_ancestor_tx, ancestor_info)| {
                 ancestor_info.descendant_vsize += vsize;
                 ancestor_info.descendant_modified_weight =
                     saturating_add_weight(
@@ -621,10 +629,10 @@ impl Mempool {
         // already in the mempool, so they were inserted before their parent.
         let direct_children: imbl::HashSet<Txid> =
             self.tx_childs.0.get(&txid).cloned().unwrap_or_default();
-        // `(txid, stale key, updated key)`. Collected rather than applied in
-        // the walk below, which holds `self.txs` borrowed and can only fail
-        // with `MissingDescendantError`.
-        let mut rekeyed_descendants = Vec::<(Txid, FeeRate, FeeRate)>::new();
+        // `(txid, stale key)`. Collected rather than applied in the walk
+        // below, which holds `self.txs` borrowed and can only fail with
+        // `MissingDescendantError`.
+        let mut stale_descendants = Vec::<(Txid, FeeRate)>::new();
         self.txs.descendants_mut(txid).skip(1).for_each(
             |(descendant_tx, descendant_info)| {
                 let descendant_txid = descendant_tx.compute_txid();
@@ -640,23 +648,8 @@ impl Mempool {
                         .ancestor_modified_weight
                         .to_vbytes_ceil(),
                 };
-                descendant_info.ancestor_vsize += vsize;
-                descendant_info.ancestor_modified_weight =
-                    saturating_add_weight(
-                        descendant_info.ancestor_modified_weight,
-                        modified_weight,
-                    );
-                descendant_info.fees.ancestor += modified_fee;
-                rekeyed_descendants.push((
-                    descendant_txid,
-                    stale_ancestor_fee_rate,
-                    FeeRate {
-                        fee: descendant_info.fees.ancestor,
-                        vsize: descendant_info
-                            .ancestor_modified_weight
-                            .to_vbytes_ceil(),
-                    },
-                ));
+                stale_descendants
+                    .push((descendant_txid, stale_ancestor_fee_rate));
                 // `depends` was computed at the child's own insert, from the
                 // parents present then. Unfilled, the child is proposed as a
                 // dependency-free root, without the parent it spends.
@@ -670,11 +663,13 @@ impl Mempool {
                 Ok(())
             },
         )?;
-        // This tx joined each descendant's ancestor set, changing the fee rate
+        // This tx joined each descendant's ancestor set, along with any of its
+        // own ancestors that were not there already, changing the fee rate
         // they are keyed by. Mirrors what `remove` does in reverse; left
         // stale, the next `remove` -- so every `propose_txs` -- fails with
         // `MissingByAncestorFeeRateKey`.
-        for (descendant_txid, stale, updated) in rekeyed_descendants {
+        for (descendant_txid, stale) in stale_descendants {
+            let updated = self.recompute_ancestor_stats(descendant_txid)?;
             if !self.by_ancestor_fee_rate.remove(stale, descendant_txid) {
                 return Err(MissingByAncestorFeeRateKeyError(stale).into());
             }
@@ -694,18 +689,48 @@ impl Mempool {
             )?;
         }
         let (_, info) = self.txs.0.get_mut(&txid).unwrap();
-        info.fees.ancestor = ancestor_fees;
         info.fees.descendant = descendant_fees;
-        info.ancestor_modified_weight = ancestor_modified_weight;
-        info.ancestor_vsize = ancestor_vsize;
         info.descendant_modified_weight = descendant_modified_weight;
         info.descendant_vsize = descendant_vsize;
-        let ancestor_fee_rate = FeeRate {
-            fee: ancestor_fees,
-            vsize: ancestor_modified_weight.to_vbytes_ceil(),
-        };
+        let ancestor_fee_rate = self.recompute_ancestor_stats(txid)?;
         self.by_ancestor_fee_rate.insert(ancestor_fee_rate, txid);
         Ok(res)
+    }
+
+    /// Recompute a tx's ancestor stats from all of its ancestors.
+    /// Returns the updated ancestor fee rate.
+    fn recompute_ancestor_stats(
+        &mut self,
+        txid: Txid,
+    ) -> Result<FeeRate, MissingAncestorError> {
+        let missing = || MissingAncestorError {
+            tx: txid,
+            missing: txid,
+        };
+        let (tx, info) = self.txs.0.get(&txid).ok_or_else(missing)?;
+        let mut fees = info.fees.modified;
+        let mut modified_weight = info.modified_weight;
+        let mut sigop_cost = info.sigop_cost;
+        let mut vsize = tx.vsize() as u64;
+        let mut ancestors = self.txs.ancestors(txid);
+        while let Some((_, ancestor_tx, ancestor_info)) = ancestors.next()? {
+            fees += ancestor_info.fees.modified;
+            modified_weight = saturating_add_weight(
+                modified_weight,
+                ancestor_info.modified_weight,
+            );
+            sigop_cost += ancestor_info.sigop_cost;
+            vsize += ancestor_tx.vsize() as u64;
+        }
+        let (_, info) = self.txs.0.get_mut(&txid).ok_or_else(missing)?;
+        info.fees.ancestor = fees;
+        info.ancestor_modified_weight = modified_weight;
+        info.ancestor_sigop_cost = sigop_cost;
+        info.ancestor_vsize = vsize;
+        Ok(FeeRate {
+            fee: fees,
+            vsize: modified_weight.to_vbytes_ceil(),
+        })
     }
 
     /// Remove a tx from the mempool. Descendants are updated but not removed.
@@ -718,6 +743,7 @@ impl Mempool {
         };
         let ancestor_modified_weight = info.ancestor_modified_weight;
         let modified_weight = info.modified_weight;
+        let sigop_cost = info.sigop_cost;
         let vsize = tx.vsize() as u64;
         let fees = info.fees;
         for spent_tx in tx.input.iter().map(|input| input.previous_output.txid)
@@ -748,6 +774,7 @@ impl Mempool {
                     modified_weight,
                 );
                 desc_info.ancestor_vsize -= vsize;
+                desc_info.ancestor_sigop_cost -= sigop_cost;
                 desc_info.fees.ancestor -= fees.modified;
                 let ancestor_fee_rate = FeeRate {
                     fee: desc_info.fees.ancestor,
@@ -896,27 +923,42 @@ impl Mempool {
     /// If no weight limit is specified, or the specified weight exceeds
     /// `Weight::MAX_BLOCK`, then `Weight::MAX_BLOCK` will be used as the
     /// weight limit.
+    /// The sigop cost of the selected txs does not exceed `sigop_cost_limit`.
     fn propose_txs_mut(
         &mut self,
         weight_limit: Option<Weight>,
+        sigop_cost_limit: u64,
     ) -> Result<IndexSet<Txid>, MempoolRemoveError> {
         let mut res = IndexSet::new();
         let mut weight_remaining = weight_limit
             .unwrap_or(MAX_USABLE_BLOCK_WEIGHT)
             .min(MAX_USABLE_BLOCK_WEIGHT);
-        tracing::debug!(%weight_remaining, "Selecting txs");
+        let mut sigop_cost_remaining = sigop_cost_limit;
+        tracing::debug!(
+            %weight_remaining,
+            sigop_cost_remaining,
+            "Selecting txs"
+        );
         loop {
-            let Some((ancestor_fee_rate, txid)) = self
-                .by_ancestor_fee_rate
-                .iter_rev()
-                .find(|(ancestor_fee_rate, _txid)| {
-                    Weight::from_vb(ancestor_fee_rate.vsize).is_some_and(
-                        |ancestors_weight| ancestors_weight <= weight_remaining,
-                    )
-                })
+            let Some((ancestor_fee_rate, txid)) =
+                self.by_ancestor_fee_rate.iter_rev().next()
             else {
                 break;
             };
+            let ancestors_sigop_cost = self
+                .txs
+                .0
+                .get(&txid)
+                .map_or(u64::MAX, |(_, info)| info.ancestor_sigop_cost);
+            let fits = Weight::from_vb(ancestor_fee_rate.vsize)
+                .is_some_and(|weight| weight <= weight_remaining)
+                && ancestors_sigop_cost <= sigop_cost_remaining;
+            if !fits {
+                // Can only fit later if one of its ancestors is selected,
+                // which inserts it again
+                self.by_ancestor_fee_rate.defer(ancestor_fee_rate, txid);
+                continue;
+            }
             tracing::trace!(%txid, "Proposing tx with ancestors");
             // stack of txs to add
             let mut to_add = vec![(txid, false)];
@@ -949,6 +991,7 @@ impl Mempool {
             }
             let txs_weight = Weight::from_vb_unwrap(ancestor_fee_rate.vsize);
             weight_remaining -= txs_weight;
+            sigop_cost_remaining -= ancestors_sigop_cost;
         }
         Ok(res)
     }
@@ -956,8 +999,11 @@ impl Mempool {
     pub fn propose_txs(
         &self,
         weight_limit: Option<Weight>,
+        sigop_cost_limit: u64,
     ) -> Result<Vec<BlockTemplateTransaction>, MempoolRemoveError> {
-        let mut txs = self.clone().propose_txs_mut(weight_limit)?;
+        let mut txs = self
+            .clone()
+            .propose_txs_mut(weight_limit, sigop_cost_limit)?;
         let mut res = Vec::new();
         // build result in reverse order
         while let Some(txid) = txs.pop() {
@@ -990,8 +1036,7 @@ impl Mempool {
                 fee: bitcoin::SignedAmount::from_sat(
                     info.fees.base.to_sat() as i64
                 ),
-                // FIXME: compute this
-                sigops: None,
+                sigops: Some(info.sigop_cost),
                 weight: tx.weight().to_wu(),
             };
             res.push(block_template_tx);
@@ -1051,6 +1096,7 @@ mod tests {
             Amount::from_sat(100),
             OrdSet::unit(absent_txid),
             weight,
+            0,
         );
 
         assert!(result.is_ok(), "insert failed: {result:?}");

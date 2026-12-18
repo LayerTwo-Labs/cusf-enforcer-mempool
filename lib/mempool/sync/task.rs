@@ -15,7 +15,10 @@ use std::{
     sync::Arc,
 };
 
-use bitcoin::{Amount, BlockHash, OutPoint, Transaction, TxIn, Txid, Weight};
+use bitcoin::{
+    Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxIn, Txid, Weight,
+    constants::MAX_BLOCK_SIGOPS_COST,
+};
 use bitcoin_jsonrpsee::{
     bitcoin::hashes::Hash as _,
     client::{BoolWitness, GetRawMempoolClient as _, RawMempoolWithSequence},
@@ -155,6 +158,9 @@ pub struct SyncState {
     /// itself in the mempool -- which carries dependency semantics and must
     /// still be resolved -- from a confirmed one, which does not.
     mempool_txids: HashSet<Txid>,
+    /// Script pubkeys of confirmed outputs spent by mempool txs, from
+    /// `gettxout`. `None` if the output was not found.
+    spent_spks: HashMap<OutPoint, Option<ScriptBuf>>,
 }
 
 /// Sync state, mutably borrowed while applying an action from the queue
@@ -171,6 +177,7 @@ struct SyncStateBorrowedMut<'a> {
     unavailable_txs: &'a mut HashSet<Txid>,
     known_fees: &'a HashMap<Txid, Amount>,
     mempool_txids: &'a HashSet<Txid>,
+    spent_spks: &'a mut HashMap<OutPoint, Option<ScriptBuf>>,
 }
 
 pub struct MempoolSyncing<Enforcer> {
@@ -575,6 +582,7 @@ where
                     unavailable_txs: &mut sync_state.unavailable_txs,
                     known_fees: &sync_state.known_fees,
                     mempool_txids: &sync_state.mempool_txids,
+                    spent_spks: &mut sync_state.spent_spks,
                 };
                 let () = connect_block(inner, sync_state, &resp_block).await?;
             };
@@ -642,8 +650,8 @@ fn handle_resp_tx(sync_state: &mut SyncState, tx: Transaction) {
 enum ParentTxsResult<'a> {
     /// First rejected parent tx, by vin
     Rejected(Txid),
-    /// Required parent txs, sorted by vin
-    Required(LinkedHashSet<Txid>),
+    /// Requests for required parent txs and spent outputs, sorted by vin
+    Required(LinkedHashSet<RequestItem>),
     /// Unavailable parent txs, sorted by vin
     Unavailable(LinkedHashSet<Txid>),
     /// Abandoned parent txs, sorted by vin
@@ -666,6 +674,7 @@ struct ParentCaches<'a> {
     tx_cache: &'a HashMap<Txid, Transaction>,
     unavailable_txs: &'a HashSet<Txid>,
     mempool_txids: &'a HashSet<Txid>,
+    spent_spks: &'a HashMap<OutPoint, Option<ScriptBuf>>,
 }
 
 /// `fee_known`: when the node has already supplied this tx's fee, a confirmed
@@ -683,9 +692,10 @@ fn try_get_parent_txs_from_caches<'a>(
         tx_cache,
         unavailable_txs,
         mempool_txids,
+        spent_spks,
     } = caches;
     let mut abandoned_input_txs = LinkedHashSet::new();
-    let mut input_txs_needed = LinkedHashSet::new();
+    let mut required = LinkedHashSet::new();
     let mut unavailable_input_txs = LinkedHashSet::new();
     let mut input_txs = HashMap::<Txid, &Transaction>::new();
     for input in vin {
@@ -704,15 +714,17 @@ fn try_get_parent_txs_from_caches<'a>(
         } else if unavailable_txs.contains(&input_txid) {
             unavailable_input_txs.replace(input_txid);
         } else if fee_known && !mempool_txids.contains(&input_txid) {
-            // Confirmed parent, and Core already gave us this tx's fee. It was
-            // only ever fetched to read the value of the output being spent,
-            // so there is nothing left to learn from it.
+            // Confirmed parent, and Core already gave us this tx's fee. Only
+            // the spent output is needed, for the tx's sigop cost.
+            if !spent_spks.contains_key(&input.previous_output) {
+                required.replace(RequestItem::TxOut(input.previous_output));
+            }
         } else {
-            input_txs_needed.replace(input_txid);
+            required.replace(RequestItem::Tx(input_txid, false));
         }
     }
-    if !input_txs_needed.is_empty() {
-        ParentTxsResult::Required(input_txs_needed)
+    if !required.is_empty() {
+        ParentTxsResult::Required(required)
     } else if !unavailable_input_txs.is_empty() {
         ParentTxsResult::Unavailable(unavailable_input_txs)
     } else if !abandoned_input_txs.is_empty() {
@@ -787,6 +799,7 @@ where
         tx_cache: sync_state.tx_cache,
         unavailable_txs: sync_state.unavailable_txs,
         mempool_txids: sync_state.mempool_txids,
+        spent_spks: sync_state.spent_spks,
     };
     match try_get_parent_txs_from_caches(caches, &tx.input, known_fee.is_some())
     {
@@ -817,13 +830,13 @@ where
             inner.unfiltered_mempool.txs.insert(txid);
             Ok(true)
         }
-        ParentTxsResult::Required(required_parents) => {
-            for input_txid in required_parents.into_iter().rev() {
-                sync_state.txs_needed.replace(input_txid);
-                sync_state.txs_needed.to_front(&input_txid);
-                sync_state
-                    .request_queue
-                    .push_front(RequestItem::Tx(input_txid, false))
+        ParentTxsResult::Required(required) => {
+            for request in required.into_iter().rev() {
+                if let RequestItem::Tx(input_txid, _) = request {
+                    sync_state.txs_needed.replace(input_txid);
+                    sync_state.txs_needed.to_front(&input_txid);
+                }
+                sync_state.request_queue.push_front(request)
             }
             Ok(false)
         }
@@ -842,6 +855,23 @@ where
                 Some(fee) => fee,
                 None => fee_delta(tx, &parent_txs)?,
             };
+            // If a spent output is gone, the tx was mined or replaced, and its
+            // removal is already on the way. Or, rarely, a reorg unconfirmed
+            // the output. Keep the tx out of block templates, with a sigop
+            // cost that never fits.
+            let sigop_cost = crate::sigops::sigop_cost(tx, |outpoint| {
+                match parent_txs.get(&outpoint.txid) {
+                    Some(parent) => parent
+                        .output
+                        .get(outpoint.vout as usize)
+                        .map(|output| output.script_pubkey.as_script()),
+                    None => sync_state.spent_spks.get(outpoint)?.as_deref(),
+                }
+            })
+            .unwrap_or(MAX_BLOCK_SIGOPS_COST as u64);
+            for input in &tx.input {
+                sync_state.spent_spks.remove(&input.previous_output);
+            }
             match inner
                 .enforcer
                 .borrow_mut()
@@ -860,6 +890,7 @@ where
                         fee_delta,
                         conflicts_with.into(),
                         modified_weight,
+                        sigop_cost,
                     ) {
                         Ok(_) => (),
                         // Mirroring someone else's mempool means the same tx
@@ -1028,6 +1059,7 @@ where
                 unavailable_txs: &mut sync_state.unavailable_txs,
                 known_fees: &sync_state.known_fees,
                 mempool_txids: &sync_state.mempool_txids,
+                spent_spks: &mut sync_state.spent_spks,
             };
             try_add_tx_from_caches(inner, sync_state, txid)?.into()
         }
@@ -1042,6 +1074,7 @@ where
                 unavailable_txs: &mut sync_state.unavailable_txs,
                 known_fees: &sync_state.known_fees,
                 mempool_txids: &sync_state.mempool_txids,
+                spent_spks: &mut sync_state.spent_spks,
             };
             try_apply_seq_message(inner, sync_state, &seq_msg).await?
         }
@@ -1088,17 +1121,22 @@ where
                 if in_mempool {
                     let fee_known =
                         sync_state.known_fees.contains_key(&tx.compute_txid());
-                    for input_txid in
-                        tx.input.iter().map(|input| input.previous_output.txid)
-                    {
-                        if !needs_parent_fetch(
+                    for input in &tx.input {
+                        let input_txid = input.previous_output.txid;
+                        if needs_parent_fetch(
                             sync_state,
                             fee_known,
                             &input_txid,
                         ) {
-                            continue;
+                            input_txs_needed.replace(input_txid);
+                        } else if !sync_state
+                            .mempool_txids
+                            .contains(&input_txid)
+                        {
+                            sync_state.request_queue.push_front(
+                                RequestItem::TxOut(input.previous_output),
+                            );
                         }
-                        input_txs_needed.replace(input_txid);
                     }
                 }
                 let () = handle_resp_tx(sync_state, tx);
@@ -1111,6 +1149,9 @@ where
                     .request_queue
                     .push_front(RequestItem::Tx(input_txid, false))
             }
+        }
+        BatchedResponseItem::BatchTxOut(txouts) => {
+            sync_state.spent_spks.extend(txouts);
         }
         BatchedResponseItem::Single(ResponseItem::Block(block)) => {
             tracing::debug!(%block.hash, "Handling block response");
@@ -1411,8 +1452,20 @@ where
             seed_tx_cache_from_dat(path, &txids, &mut tx_cache);
         }
         for txid in &txids {
-            if !tx_cache.contains_key(txid) {
-                request_queue.push_back(RequestItem::Tx(*txid, true));
+            match tx_cache.get(txid) {
+                // No tx response will request these
+                Some(tx) if known_fees.contains_key(txid) => {
+                    for input in &tx.input {
+                        if !mempool_txids.contains(&input.previous_output.txid)
+                        {
+                            request_queue.push_back(RequestItem::TxOut(
+                                input.previous_output,
+                            ));
+                        }
+                    }
+                }
+                Some(_) => (),
+                None => request_queue.push_back(RequestItem::Tx(*txid, true)),
             }
         }
         let txs_needed = LinkedHashSet::from_iter(
@@ -1436,6 +1489,7 @@ where
             unavailable_txs: HashSet::new(),
             known_fees,
             mempool_txids,
+            spent_spks: HashMap::new(),
         }
     };
 
@@ -1675,6 +1729,7 @@ mod tests {
                 unavailable_txs: &mut unavailable_txs,
                 known_fees: &HashMap::new(),
                 mempool_txids: &HashSet::new(),
+                spent_spks: &mut HashMap::new(),
             };
             let added = try_add_tx_from_caches::<_, DefaultEnforcer>(
                 &mut inner, sync_state, txid,
@@ -1704,6 +1759,7 @@ mod tests {
                 unavailable_txs: &mut unavailable_txs,
                 known_fees: &HashMap::new(),
                 mempool_txids: &HashSet::new(),
+                spent_spks: &mut HashMap::new(),
             };
             let added = try_add_tx_from_caches::<_, DefaultEnforcer>(
                 &mut inner, sync_state, txid,

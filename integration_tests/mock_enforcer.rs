@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use bitcoin::{BlockHash, Transaction, Txid};
+use bitcoin::{Amount, BlockHash, Transaction, Txid};
 use cusf_enforcer_mempool::{
     cusf_block_producer::{
         CoinbaseTxn, CusfBlockProducer, FilledBlockTemplate,
@@ -51,6 +51,7 @@ struct MockEnforcerInner {
     always_remove_on_connect: HashSet<Txid>,
     remove_on_disconnect: HashMap<BlockHash, HashSet<Txid>>,
     always_remove_on_disconnect: HashSet<Txid>,
+    unreserved_suffix_tx: Option<(Transaction, u64)>,
     log: Vec<MockCall>,
 }
 
@@ -97,6 +98,12 @@ impl MockEnforcer {
     /// Multiple queued blocks are reported one per call, in order.
     pub fn report_invalid_block_on_sync(&self, block_hash: BlockHash) {
         self.inner.lock().sync_invalid_blocks.push(block_hash);
+    }
+
+    /// Add `tx` to every block template once mempool txs are selected, without
+    /// having reserved anything for it.
+    pub fn set_unreserved_suffix_tx(&self, tx: Transaction, sigop_cost: u64) {
+        self.inner.lock().unreserved_suffix_tx = Some((tx, sigop_cost));
     }
 
     /// Tips that `sync_to_tip` has been invoked with, in call order.
@@ -267,9 +274,8 @@ impl CusfEnforcer for MockEnforcer {
 }
 
 /// The GBT server bounds its enforcer by `CusfBlockProducer`, so the mock
-/// needs it to be usable there at all. Both hooks are deliberately no-ops:
-/// the mock exists to exercise enforcer *policy*, and leaving the template
-/// untouched matches what `DefaultEnforcer` does.
+/// needs it to be usable there at all. Leaves the template untouched, as
+/// `DefaultEnforcer` does, unless a suffix tx is configured.
 impl CusfBlockProducer for MockEnforcer {
     type InitialBlockTemplateError = Infallible;
 
@@ -291,11 +297,15 @@ impl CusfBlockProducer for MockEnforcer {
         &self,
         _parent_block_hash: &BlockHash,
         _coinbase_txn_wit: typewit::const_marker::BoolWit<COINBASE_TXN>,
-        _template: &mut FilledBlockTemplate<COINBASE_TXN>,
+        template: &mut FilledBlockTemplate<COINBASE_TXN>,
     ) -> Result<(), Self::FinalizeBlockTemplateError>
     where
         typewit::const_marker::Bool<COINBASE_TXN>: CoinbaseTxn,
     {
+        let suffix_tx = self.inner.lock().unreserved_suffix_tx.clone();
+        template.suffix_txs().extend(
+            suffix_tx.map(|(tx, sigop_cost)| (tx, Amount::ZERO, sigop_cost)),
+        );
         Ok(())
     }
 }

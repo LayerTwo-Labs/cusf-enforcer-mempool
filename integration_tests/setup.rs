@@ -4,7 +4,7 @@
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use bitcoin::{Address, BlockHash, Txid};
+use bitcoin::{Address, BlockHash, Txid, constants::MAX_BLOCK_SIGOPS_COST};
 use bitcoin_jsonrpsee::client::BlockTemplateTransaction;
 use cusf_enforcer_mempool::{
     cusf_enforcer::CusfEnforcer,
@@ -401,10 +401,14 @@ pub async fn local_block_template<E>(
 where
     E: CusfEnforcer + Send + Sync + 'static,
 {
-    sync.with(|mempool, _| Box::pin(async move { mempool.propose_txs(None) }))
-        .await
-        .ok_or_else(|| anyhow::anyhow!("mempool sync task is not running"))?
-        .map_err(|err| anyhow::Error::new(err).context("propose_txs"))
+    sync.with(|mempool, _| {
+        Box::pin(async move {
+            mempool.propose_txs(None, MAX_BLOCK_SIGOPS_COST as u64)
+        })
+    })
+    .await
+    .ok_or_else(|| anyhow::anyhow!("mempool sync task is not running"))?
+    .map_err(|err| anyhow::Error::new(err).context("propose_txs"))
 }
 
 pub async fn local_mempool_txids<E>(sync: &MempoolSync<E>) -> HashSet<Txid>
@@ -414,7 +418,7 @@ where
     sync.with(|mempool, _| {
         Box::pin(async move {
             mempool
-                .propose_txs(None)
+                .propose_txs(None, MAX_BLOCK_SIGOPS_COST as u64)
                 .map(|v| v.into_iter().map(|t| t.txid).collect())
                 .unwrap_or_default()
         })
