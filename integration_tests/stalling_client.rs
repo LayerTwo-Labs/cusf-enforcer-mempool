@@ -37,6 +37,8 @@ pub struct BatchMember {
 #[derive(Clone)]
 pub struct StallingClient {
     inner: RpcClient,
+    /// The method whose calls can be stalled.
+    method: &'static str,
     armed: Arc<Mutex<bool>>,
     /// Separate arm for the batched fetch path, which goes through
     /// [`ClientT::batch_request`] rather than [`ClientT::request`].
@@ -57,8 +59,14 @@ pub struct StallingClient {
 
 impl StallingClient {
     pub fn new(inner: RpcClient) -> Self {
+        Self::for_method(inner, TX_FETCH_METHOD)
+    }
+
+    /// Stall calls to `method`, instead of tx fetches.
+    pub fn for_method(inner: RpcClient, method: &'static str) -> Self {
         Self {
             inner,
+            method,
             armed: Arc::new(Mutex::new(false)),
             armed_batch: Arc::new(Mutex::new(false)),
             stalled_batch: Arc::new(Mutex::new(Vec::new())),
@@ -127,7 +135,7 @@ impl ClientT for StallingClient {
         R: DeserializeOwned,
         Params: ToRpcParams + Send,
     {
-        let should_stall = method == TX_FETCH_METHOD && self.take_arm();
+        let should_stall = method == self.method && self.take_arm();
         let arrived = self.arrived.clone();
         let release = self.release.clone();
         let inner_call = self.inner.request(method, params);
@@ -159,7 +167,7 @@ impl ClientT for StallingClient {
                 params: params.map(|p| p.get().to_owned()).unwrap_or_default(),
             })
             .collect();
-        let should_stall = members.iter().any(|m| m.method == TX_FETCH_METHOD)
+        let should_stall = members.iter().any(|m| m.method == self.method)
             && self.take_batch_arm();
         let arrived = self.arrived.clone();
         let release = self.release.clone();

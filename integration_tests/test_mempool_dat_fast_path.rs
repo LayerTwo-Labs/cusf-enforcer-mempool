@@ -7,7 +7,7 @@
 //!   2. a file full of garbage -> unreadable, must fall back
 //!   3. a path that does not exist -> must fall back
 //!
-//! All three must agree
+//! All three must agree, on the txs and on their sigop costs
 
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use bitcoin_jsonrpsee::jsonrpsee::{core::client::ClientT as _, rpc_params};
 use crate::{
     mock_enforcer::MockEnforcer,
     setup::{
-        Directories, RegtestNode, local_mempool_txids, start_mempool_sync,
+        Directories, RegtestNode, local_block_template, start_mempool_sync,
         wait_for_local_mempool,
     },
     util::{BinPaths, submit_tx, wait_for_mempool_pred},
@@ -29,13 +29,13 @@ use crate::{
 const TXS: usize = 12;
 
 /// Run an init-sync seeded from `dat`, wait for it to take in every tx that
-/// bitcoind has, and return the resulting mempool.
-async fn synced_txids(
+/// bitcoind has, and return the resulting mempool, with sigop costs.
+async fn synced_sigops(
     node: &RegtestNode,
     dat: Option<std::path::PathBuf>,
     expected: &[Txid],
     label: &str,
-) -> anyhow::Result<HashSet<Txid>> {
+) -> anyhow::Result<HashSet<(Txid, Option<u64>)>> {
     let (mempool_sync, task_errors) =
         start_mempool_sync(node, MockEnforcer::new(), dat).await?;
     let expected: HashSet<Txid> = expected.iter().copied().collect();
@@ -47,7 +47,11 @@ async fn synced_txids(
         label,
     )
     .await?;
-    Ok(local_mempool_txids(&mempool_sync).await)
+    Ok(local_block_template(&mempool_sync)
+        .await?
+        .into_iter()
+        .map(|tx| (tx.txid, tx.sigops))
+        .collect())
 }
 
 pub async fn test_mempool_dat_fast_path(
@@ -86,7 +90,7 @@ pub async fn test_mempool_dat_fast_path(
 
     // 1. The real dump.
     let from_dat =
-        synced_txids(&node, Some(dat_path.clone()), &submitted, "valid dump")
+        synced_sigops(&node, Some(dat_path.clone()), &submitted, "valid dump")
             .await?;
 
     // 2. Garbage. Bytes that are not a dump at all — a plausible outcome if the
@@ -94,14 +98,14 @@ pub async fn test_mempool_dat_fast_path(
     let garbage_path = node.bitcoind.data_dir.join("mempool.dat.garbage");
     std::fs::write(&garbage_path, vec![0xABu8; 4096])?;
     let from_garbage =
-        synced_txids(&node, Some(garbage_path), &submitted, "garbage dump")
+        synced_sigops(&node, Some(garbage_path), &submitted, "garbage dump")
             .await?;
 
     // 3. No file. The default for any enforcer not sharing a filesystem with
     //    its node.
     let missing_path = node.bitcoind.data_dir.join("mempool.dat.absent");
     let from_missing =
-        synced_txids(&node, Some(missing_path), &submitted, "absent dump")
+        synced_sigops(&node, Some(missing_path), &submitted, "absent dump")
             .await?;
 
     // The RPC-only runs are the reference: whatever they produce is what the
@@ -121,6 +125,12 @@ pub async fn test_mempool_dat_fast_path(
         from_garbage.len(),
         from_dat.difference(&from_garbage).collect::<Vec<_>>(),
         from_garbage.difference(&from_dat).collect::<Vec<_>>(),
+    );
+
+    // Each tx spends P2WPKH outputs, at a sigop cost of 1 each.
+    anyhow::ensure!(
+        from_dat.iter().all(|(_, sigops)| *sigops > Some(0)),
+        "txs without a sigop cost: {from_dat:?}"
     );
 
     // Guard against the whole thing passing vacuously on an empty mempool.
