@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use bitcoin::{BlockHash, Transaction, Txid};
+use bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, Txid};
 use bitcoin_jsonrpsee::{
     client::{
         GetBlockClient as _, GetRawTransactionClient as _,
@@ -51,6 +51,9 @@ enum RequestItem {
     /// Bool indicating if the tx is a mempool tx.
     /// `false` if the tx is needed as a dependency for a mempool tx
     Tx(Txid, bool),
+    /// A confirmed output spent by a mempool tx, from the node's UTXO set.
+    /// Needed for the spending tx's sigop cost.
+    TxOut(OutPoint),
 }
 
 /// Batched items requested while syncing
@@ -60,6 +63,7 @@ enum BatchedRequestItem {
     /// Bool indicating if the tx is a mempool tx.
     /// `false` if the tx is needed as a dependency for a mempool tx
     BatchTx(NonEmpty<(Txid, bool)>),
+    BatchTxOut(NonEmpty<OutPoint>),
     Single(RequestItem),
 }
 
@@ -75,6 +79,9 @@ impl BatchedRequestItem {
                 "getrawtransaction"
             }
             Self::Single(RequestItem::Block(_)) => "getblock",
+            Self::BatchTxOut(_) | Self::Single(RequestItem::TxOut(_)) => {
+                "gettxout"
+            }
         }
     }
 }
@@ -166,6 +173,19 @@ impl Stream for RequestQueue {
                     BatchedRequestItem::BatchTx(txids)
                 };
                 Poll::Ready(Some(batched_request))
+            }
+            Some(RequestItem::TxOut(outpoint)) => {
+                let mut outpoints = NonEmpty::new(outpoint);
+                while outpoints.len() < MAX_TX_REQUESTS_PER_BATCH {
+                    let Some(&RequestItem::TxOut(outpoint)) =
+                        queue_lock.front()
+                    else {
+                        break;
+                    };
+                    queue_lock.pop_front();
+                    outpoints.push(outpoint);
+                }
+                Poll::Ready(Some(BatchedRequestItem::BatchTxOut(outpoints)))
             }
             None => Poll::Pending,
         }
@@ -399,7 +419,22 @@ enum BatchedResponseItem {
         /// strand every tx that was batched with the one that lost.
         unavailable: Vec<Txid>,
     },
+    /// The outcome of a `gettxout` fetch. `None` if the output is not in the
+    /// node's UTXO set, eg. spent by a block that we have yet to connect.
+    BatchTxOut(Vec<(OutPoint, Option<ScriptBuf>)>),
     Single(ResponseItem),
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GetTxOutScriptPubKey {
+    hex: ScriptBuf,
+}
+
+/// `gettxout` result
+#[derive(Debug, serde::Deserialize)]
+struct GetTxOut {
+    #[serde(rename = "scriptPubKey")]
+    script_pubkey: GetTxOutScriptPubKey,
 }
 
 /// What Core answers `getrawtransaction` with when it has
@@ -445,6 +480,48 @@ fn tx_fetch_result(
             source: JsonRpcError::from(err.into_owned()),
         }),
     }
+}
+
+async fn get_tx_outs<RpcClient>(
+    rpc_client: &RpcClient,
+    outpoints: NonEmpty<OutPoint>,
+) -> Result<BatchedResponseItem, RequestError>
+where
+    RpcClient: bitcoin_jsonrpsee::client::MainClient + Sync,
+{
+    const METHOD: &str = "gettxout";
+    let mut request = BatchRequestBuilder::new();
+    for outpoint in outpoints.iter() {
+        let mut params = ArrayParams::new();
+        params.insert(outpoint.txid).unwrap();
+        params.insert(outpoint.vout).unwrap();
+        // The spending tx is in the mempool, so the output is spent there
+        params.insert(false).unwrap();
+        request.insert(METHOD, params).unwrap();
+    }
+    let resp = rpc_client
+        .batch_request::<Option<GetTxOut>>(request)
+        // Must box due to https://github.com/rust-lang/rust/issues/100013
+        .boxed()
+        .await
+        .map_err(|source| RequestError::JsonRpc {
+            method: METHOD,
+            source,
+        })?;
+    let txouts = outpoints
+        .into_iter()
+        .zip(resp)
+        .map(|(outpoint, entry)| match entry {
+            Ok(txout) => {
+                Ok((outpoint, txout.map(|txout| txout.script_pubkey.hex)))
+            }
+            Err(err) => Err(RequestError::JsonRpc {
+                method: METHOD,
+                source: JsonRpcError::from(err.into_owned()),
+            }),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(BatchedResponseItem::BatchTxOut(txouts))
 }
 
 async fn batched_request<RpcClient>(
@@ -512,6 +589,12 @@ where
                 fetched,
                 unavailable,
             })
+        }
+        BatchedRequestItem::BatchTxOut(outpoints) => {
+            get_tx_outs(rpc_client, outpoints).await
+        }
+        BatchedRequestItem::Single(RequestItem::TxOut(outpoint)) => {
+            get_tx_outs(rpc_client, NonEmpty::new(outpoint)).await
         }
         BatchedRequestItem::Single(RequestItem::Block(block_hash)) => {
             let block = rpc_client

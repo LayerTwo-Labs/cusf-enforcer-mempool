@@ -7,9 +7,10 @@ use std::{
 
 use async_trait::async_trait;
 use bitcoin::{
-    Amount, Block, BlockHash, Network, ScriptBuf, Transaction, TxOut, Txid,
-    Weight, WitnessMerkleNode, Wtxid, amount::CheckedSum, hashes::Hash as _,
-    merkle_tree, script::PushBytesBuf,
+    Amount, Block, BlockHash, Network, Script, ScriptBuf, Transaction, TxOut,
+    Txid, Weight, WitnessMerkleNode, Wtxid, amount::CheckedSum,
+    constants::WITNESS_SCALE_FACTOR, hashes::Hash as _, merkle_tree,
+    script::PushBytesBuf,
 };
 use bitcoin_jsonrpsee::client::{
     BlockTemplate, BlockTemplateRequest, BlockTemplateTransaction,
@@ -274,6 +275,15 @@ fn mempool_txs_weight_limit(
             .saturating_sub(enforcer_coinbase_txouts_weight.to_wu())
             .saturating_sub(prefix_suffix_txs_weight.to_wu()),
     )
+}
+
+/// Sigop cost reserved in block templates for the miner's coinbase tx, as in
+/// Bitcoin Core.
+pub const BLOCK_RESERVED_SIGOP_COST: u64 = 400;
+
+/// Sigop cost of a coinbase txout
+fn txout_sigop_cost(script_pubkey: &Script) -> u64 {
+    (script_pubkey.count_sigops_legacy() * WITNESS_SCALE_FACTOR) as u64
 }
 
 pub struct Server<Enforcer, RpcClient> {
@@ -584,6 +594,10 @@ where
     MempoolInsert(#[from] crate::mempool::MempoolInsertError),
     #[error(transparent)]
     MempoolRemove(#[from] crate::mempool::MempoolRemoveError),
+    #[error(
+        "block template sigop cost ({sigop_cost}) exceeds the limit ({limit})"
+    )]
+    SigopLimit { sigop_cost: u64, limit: u64 },
     #[error("weight overflow")]
     WeightOverflow,
 }
@@ -595,6 +609,7 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
     parent_block_hash: &BlockHash,
     coinbase_spk: &ScriptBuf,
     block_reserved_weight: Weight,
+    block_sigop_cost_limit: u64,
 )
     -> Result<
             (<typewit::const_marker::Bool<COINBASE_TXN> as cusf_block_producer::CoinbaseTxn>::CoinbaseTxouts,
@@ -618,13 +633,13 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
     let prefix_txids: hashlink::LinkedHashSet<Txid> = initial_block_template
         .prefix_txs
         .iter()
-        .map(|(tx, _fee)| tx.compute_txid())
+        .map(|(tx, _, _)| tx.compute_txid())
         .collect();
     let suffix_txids: hashlink::LinkedHashSet<Txid> = initial_block_template
         .suffix_txs
         .iter()
         .filter_map(|suffix_tx| match suffix_tx {
-            SuffixTxsItem::Tx((tx, _)) => Some(tx.compute_txid()),
+            SuffixTxsItem::Tx((tx, _, _)) => Some(tx.compute_txid()),
             SuffixTxsItem::Reserved { .. } => None,
         })
         .collect();
@@ -636,9 +651,11 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
     }
     let mut mempool = mempool.clone();
     tracing::debug!("Inserting prefix txs into cloned mempool");
-    for (tx, fee) in initial_block_template.prefix_txs.iter().cloned() {
+    for (tx, fee, sigop_cost) in
+        initial_block_template.prefix_txs.iter().cloned()
+    {
         let weight = tx.weight();
-        match mempool.insert(tx, fee, Default::default(), weight) {
+        match mempool.insert(tx, fee, Default::default(), weight, sigop_cost) {
             Ok(_)
             | Err(crate::mempool::MempoolInsertError::TxAlreadyExists {
                 ..
@@ -651,13 +668,13 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
         initial_block_template
             .prefix_txs
             .iter()
-            .map(|(tx, fee)| BlockTemplateTransaction {
+            .map(|(tx, fee, sigop_cost)| BlockTemplateTransaction {
                 data: bitcoin::consensus::serialize(tx),
                 txid: tx.compute_txid(),
                 hash: tx.compute_wtxid(),
                 depends: Vec::new(),
                 fee: (*fee).try_into().unwrap(),
-                sigops: None,
+                sigops: Some(*sigop_cost),
                 weight: tx.weight().to_wu(),
             })
             .collect()
@@ -693,8 +710,9 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
     }
     tracing::debug!("Proposing txs for inclusion in block");
     // Coinbase txouts required by the enforcer
-    let enforcer_coinbase_txouts_weight = {
+    let (enforcer_coinbase_txouts_weight, enforcer_coinbase_txouts_sigop_cost) = {
         let mut txouts_weight = Weight::ZERO;
+        let mut txouts_sigop_cost = 0;
         match typewit::MakeTypeWitness::MAKE {
             typewit::const_marker::BoolWit::True(wit) => {
                 let wit = wit.map(cusf_block_producer::CoinbaseTxouts);
@@ -705,11 +723,13 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
                     txouts_weight = txouts_weight
                         .checked_add(tx_out.weight())
                         .ok_or(BuildBlockError::WeightOverflow)?;
+                    txouts_sigop_cost +=
+                        txout_sigop_cost(&tx_out.script_pubkey);
                 }
             }
             typewit::const_marker::BoolWit::False(_) => (),
         };
-        txouts_weight
+        (txouts_weight, txouts_sigop_cost)
     };
     // Coinbase txouts added by the server in `finalize_coinbase_tx`
     let server_coinbase_txouts_weight = {
@@ -734,7 +754,7 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
     };
     let prefix_txs_weight = {
         let mut weight = Weight::ZERO;
-        for (tx, _) in &initial_block_template.prefix_txs {
+        for (tx, _, _) in &initial_block_template.prefix_txs {
             weight = weight
                 .checked_add(tx.weight())
                 .ok_or(BuildBlockError::WeightOverflow)?;
@@ -753,12 +773,29 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
     let prefix_suffix_txs_weight = prefix_txs_weight
         .checked_add(suffix_txs_weight)
         .ok_or(BuildBlockError::WeightOverflow)?;
-    let mempool_txs = mempool.propose_txs(Some(mempool_txs_weight_limit(
-        block_reserved_weight,
-        enforcer_coinbase_txouts_weight,
-        server_coinbase_txouts_weight,
-        prefix_suffix_txs_weight,
-    )))?;
+    let prefix_txs_sigop_costs = initial_block_template
+        .prefix_txs
+        .iter()
+        .map(|(_, _, sigop_cost)| *sigop_cost);
+    let suffix_txs_sigop_costs = initial_block_template
+        .suffix_txs
+        .iter()
+        .map(SuffixTxsItem::sigop_cost);
+    // The server's other coinbase txouts push data only
+    let reserved_sigop_cost = BLOCK_RESERVED_SIGOP_COST
+        .max(txout_sigop_cost(coinbase_spk))
+        + enforcer_coinbase_txouts_sigop_cost
+        + prefix_txs_sigop_costs.sum::<u64>()
+        + suffix_txs_sigop_costs.sum::<u64>();
+    let mempool_txs = mempool.propose_txs(
+        Some(mempool_txs_weight_limit(
+            block_reserved_weight,
+            enforcer_coinbase_txouts_weight,
+            server_coinbase_txouts_weight,
+            prefix_suffix_txs_weight,
+        )),
+        block_sigop_cost_limit.saturating_sub(reserved_sigop_cost),
+    )?;
     tracing::debug!(
         proposed_txids = %DisplayList(|| mempool_txs.iter().map(|tx| tx.txid)),
         "Proposed {} tx(s) for inclusion in block", mempool_txs.len(),
@@ -769,8 +806,9 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
         .prefix_txs
         .extend(mempool_txs.iter().map(|tx| {
             let fee = tx.fee.unsigned_abs();
+            let sigop_cost = tx.sigops.unwrap();
             let tx = bitcoin::consensus::deserialize(&tx.data).unwrap();
-            (tx, fee)
+            (tx, fee, sigop_cost)
         }));
     tracing::debug!("Adding block template suffix");
     let () = block_producer
@@ -783,13 +821,13 @@ async fn block_txs<const COINBASE_TXN: bool, BP>(
         .map_err(BuildBlockError::FinalizeBlockTemplate)?;
     res_txs.extend(mempool_txs);
     res_txs.extend(filled_block_template.suffix_txs().iter().map(
-        |(tx, fee)| BlockTemplateTransaction {
+        |(tx, fee, sigop_cost)| BlockTemplateTransaction {
             data: bitcoin::consensus::serialize(tx),
             txid: tx.compute_txid(),
             hash: tx.compute_wtxid(),
             depends: Vec::new(),
             fee: (*fee).try_into().unwrap(),
-            sigops: None,
+            sigops: Some(*sigop_cost),
             weight: tx.weight().to_wu(),
         },
     ));
@@ -828,6 +866,7 @@ struct MempoolQueryOutput {
 async fn query_mempool<'a, Enforcer>(
     coinbase_spk: ScriptBuf,
     block_reserved_weight: Weight,
+    block_sigop_cost_limit: u64,
     coinbasetxn: bool,
     network: Network,
     mempool: &'a Mempool,
@@ -845,6 +884,7 @@ where
             &tip_block.hash,
             &coinbase_spk,
             block_reserved_weight,
+            block_sigop_cost_limit,
         )
         .await?;
         tracing::debug!("Finalizing coinbase txn");
@@ -865,10 +905,24 @@ where
             &tip_block.hash,
             &coinbase_spk,
             block_reserved_weight,
+            block_sigop_cost_limit,
         )
         .await?;
         (None, block_txs, None)
     };
+    // The block producer can add more than it reserved
+    let sigop_cost = coinbase_txn
+        .as_ref()
+        .map_or(BLOCK_RESERVED_SIGOP_COST, |tx: &Transaction| {
+            tx.total_sigop_cost(|_| None) as u64
+        })
+        + block_txs.iter().filter_map(|tx| tx.sigops).sum::<u64>();
+    if sigop_cost > block_sigop_cost_limit {
+        return Err(BuildBlockError::SigopLimit {
+            sigop_cost,
+            limit: block_sigop_cost_limit,
+        });
+    }
     Ok(MempoolQueryOutput {
         prev_blockhash: tip_block.hash,
         tip_block_mediantime: tip_block.mediantime,
@@ -1032,6 +1086,8 @@ where
                     });
                 let coinbase_spk = self.coinbase_spk.clone();
                 let block_reserved_weight = self.block_reserved_weight;
+                let block_sigop_cost_limit = sigop_limit
+                    .min(bitcoin::constants::MAX_BLOCK_SIGOPS_COST as u64);
                 let network = self.network;
                 async move {
                     if let Some(cached_block_templates) = cached_block_templates
@@ -1049,6 +1105,7 @@ where
                         query_mempool(
                             coinbase_spk,
                             block_reserved_weight,
+                            block_sigop_cost_limit,
                             request.capabilities.contains("coinbasetxn"),
                             network,
                             mempool,

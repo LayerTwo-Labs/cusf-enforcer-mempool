@@ -45,21 +45,34 @@ pub mod initial_block_template {
 
     use crate::cusf_block_producer::CoinbaseTxn;
 
-    pub type TxsItem = (Transaction, bitcoin::Amount);
+    /// Tx, with absolute fee and consensus sigop cost
+    pub type TxsItem = (Transaction, bitcoin::Amount, u64);
 
     #[derive(Clone, Debug)]
     pub enum SuffixTxsItem {
         /// Transaction is already generated
         Tx(TxsItem),
-        /// Reserved, tx will be generated after mempool txs are selected
-        Reserved { weight: bitcoin::Weight },
+        /// Reserved, tx will be generated after mempool txs are selected.
+        /// The generated tx must not exceed the reserved weight or sigop
+        /// cost.
+        Reserved {
+            weight: bitcoin::Weight,
+            sigop_cost: u64,
+        },
     }
 
     impl SuffixTxsItem {
         pub fn weight(&self) -> bitcoin::Weight {
             match self {
-                Self::Tx((tx, _)) => tx.weight(),
-                Self::Reserved { weight } => *weight,
+                Self::Tx((tx, _, _)) => tx.weight(),
+                Self::Reserved { weight, .. } => *weight,
+            }
+        }
+
+        pub fn sigop_cost(&self) -> u64 {
+            match self {
+                Self::Tx((_, _, sigop_cost))
+                | Self::Reserved { sigop_cost, .. } => *sigop_cost,
             }
         }
     }
